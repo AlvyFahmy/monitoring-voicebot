@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice Bot Monitoring (GitHub Auto-Reload)</title>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <style>
+    body { font-family: Consolas, monospace; font-size: 12px; margin: 14px; color: #111; }
+    .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; padding: 8px; background: #f4f6f8; border: 1px solid #cbd5e1; }
+    button, select, input { font: inherit; padding: 3px 7px; }
+    .wrap { overflow-x: auto; margin: 6px 0 16px; }
+    table { border-collapse: collapse; }
+    th, td { border: 1px solid #94a3b8; padding: 2px 6px; white-space: nowrap; }
+    th { background: #dbeafe; text-align: left; }
+    td.num, th.num { text-align: right; }
+    tfoot td { background: #fef9c3; font-weight: bold; }
+    .err { color: #991b1b; background: #fee2e2; padding: 6px 10px; display: none; margin-bottom: 8px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <input type="text" id="repo" value="AlvyFahmy/monitoring-voicebot" size="27" placeholder="owner/repo" />
+    <input type="text" id="branch" value="main" size="6" placeholder="branch" />
+    <input type="text" id="path" value="" size="12" placeholder="folder (opsional)" />
+    <button id="reloadBtn" type="button">Reload GitHub</button>
+    <select id="autoSel">
+      <option value="0">Auto: Off</option>
+      <option value="60">Auto: 1m</option>
+      <option value="300" selected>Auto: 5m</option>
+      <option value="900">Auto: 15m</option>
+    </select>
+    <input type="file" id="files" accept=".xlsx,.xls,.csv" multiple />
+    <label><input type="checkbox" id="dedup" checked /> Dedup</label>
+    <select id="monthSel"></select>
+    <select id="taskSel"><option value="ALL">ALL Task</option></select>
+    <button id="copyTextBtn" type="button">Copy</button>
+    <button id="copyHtmlBtn" type="button">Copy Email</button>
+    <button id="csvBtn" type="button">CSV</button>
+    <span id="info">Belum ada data</span>
+  </div>
+  <div id="errBox" class="err"></div>
+  <div id="out">Memuat data dari GitHub... (atau upload file lokal untuk tes).</div>
+
+  <script>
+    const LABELS = {
+      A: 'Want to Make a Payment',
+      B: 'not willing to Pay',
+      C: 'Paid',
+      D: 'Pick up by others/Leave Message/Deny Register',
+      E: 'Needs follow up/Unclear/Unclassified',
+      F: 'Failed to Connect',
+      G: 'Voice Mail',
+      H: 'Need Help',
+      I: 'Busy/Call Later',
+      J: 'Special Circumstance',
+      K: 'Complain/Already Called',
+      L: 'Disconnection request',
+      O: 'No voice/No Response',
+      W: 'Wrong Number'
+    };
+    const CODES = ['A','B','C','D','E','F','G','H','I','J','K','L','O','W'];
+    const UNSUCCESS = new Set(['F','G']);
+    let rows = [], csvData = [], timer = null, loading = false;
+
+    const showErr = m => { errBox.textContent = m || ''; errBox.style.display = m ? 'block' : 'none'; };
+    const nfmt = v => Number(v || 0).toLocaleString('id-ID');
+    const pfmt = (a, b) => b ? ((a / b) * 100).toFixed(1).replace('.', ',') + '%' : '0,0%';
+    const ymd = (v, fn) => {
+      const s = String(v || '').match(/(20\d{2})[-_\/](0[1-9]|1[0-2])[-_\/](0[1-9]|[12]\d|3[01])/);
+      if (s) return `${s[1]}-${s[2]}-${s[3]}`;
+      const f = String(fn || '').match(/(20\d{2})[-_](0[1-9]|1[0-2])[-_](0[1-9]|[12]\d|3[01])/);
+      return f ? `${f[1]}-${f[2]}-${f[3]}` : '2026-12-25';
+    };
+
+    function colHeatStyle(val, maxVal) {
+      if (!maxVal || val <= 0) return '';
+      const t = Math.min(1, val / maxVal);
+      return `background:rgb(${Math.round(255 - t * 120)},${Math.round(255 - t * 25)},${Math.round(255 - t * 135)});${t >= 0.7 ? 'font-weight:bold;' : ''}`;
+    }
+
+    function pinkHeatStyle(val, maxVal) {
+      if (!maxVal || val <= 0) return '';
+      const t = Math.min(1, val / maxVal);
+      return `background:rgb(255,${Math.round(241 - t * 75)},${Math.round(245 - t * 65)});${t >= 0.7 ? 'font-weight:bold;' : ''}`;
+    }
+
+    function parseBuffer(buf, fileName) {
+      let raw = [];
+      if (/\.csv$/i.test(fileName)) {
+        const txt = new TextDecoder().decode(buf);
+        const sep = txt.includes(';') ? ';' : ',';
+        raw = txt.split(/\r?\n/).filter(Boolean).map(l => l.split(sep));
+      } else {
+        const wb = XLSX.read(buf, { type: 'array' });
+        const sh = wb.SheetNames.find(n => n.toLowerCase() === 'details') || wb.SheetNames[0];
+        raw = XLSX.utils.sheet_to_json(wb.Sheets[sh], { header: 1, defval: '' });
+      }
+      const hIdx = raw.findIndex(r => r.some(c => String(c).trim().toLowerCase() === 'intention'));
+      if (hIdx < 0) throw new Error(`Kolom Intention tidak ketemu di ${fileName}`);
+      const h = raw[hIdx].map(c => String(c).trim().toLowerCase());
+      const iInt = h.indexOf('intention'), iId = h.indexOf('id'), iCall = h.indexOf('call_id'), iTime = h.indexOf('call_time'), iTask = h.indexOf('task_name');
+      const parsed = [];
+      for (let i = hIdx + 1; i < raw.length; i++) {
+        const r = raw[i]; if (!r || !r.length) continue;
+        const code = String(r[iInt] || 'E').trim().toUpperCase();
+        const d = ymd(iTime >= 0 ? r[iTime] : '', fileName);
+        parsed.push({
+          file: fileName, i,
+          id: iId >= 0 ? String(r[iId]).trim() : '',
+          call: iCall >= 0 ? String(r[iCall]).trim() : '',
+          date: d, month: d.slice(0, 7), day: +d.slice(8, 10),
+          task: iTask >= 0 ? String(r[iTask] || 'Default').trim() : 'Default',
+          code, fail: UNSUCCESS.has(code)
+        });
+      }
+      return parsed;
+    }
+
+    function refreshFilters() {
+      const prevM = monthSel.value, prevT = taskSel.value;
+      const tasks = [...new Set(rows.map(r => r.task))].sort();
+      taskSel.innerHTML = '<option value="ALL">ALL Task</option>' + tasks.map(t => `<option>${t}</option>`).join('');
+      if (tasks.includes(prevT)) taskSel.value = prevT;
+      const months = [...new Set(rows.map(r => r.month))].sort();
+      monthSel.innerHTML = months.map(m => `<option>${m}</option>`).join('');
+      if (months.includes(prevM)) monthSel.value = prevM;
+      else if (months.length) monthSel.value = months.at(-1);
+    }
+
+    async function listRepoFiles(repoVal, br, cleanPath) {
+      const apiUrl = `https://api.github.com/repos/${repoVal}/contents/${cleanPath ? cleanPath + '/' : ''}?ref=${encodeURIComponent(br)}`;
+      const res = await fetch(apiUrl, { cache: 'no-store' });
+      if (res.ok) {
+        const items = await res.json();
+        return (Array.isArray(items) ? items : [])
+          .filter(f => f.type === 'file' && /^detail_.*\.(xlsx|xls|csv)$/i.test(f.name) || (f.type === 'file' && /\.(xlsx|xls|csv)$/i.test(f.name) && !/\.html?$/i.test(f.name)))
+          .map(f => ({ name: f.name, path: f.path, download_url: f.download_url }));
+      }
+      const treeRes = await fetch(`https://api.github.com/repos/${repoVal}/git/trees/${encodeURIComponent(br)}?recursive=1`, { cache: 'no-store' });
+      if (!treeRes.ok) throw new Error(`GitHub API ${res.status} (cek repo publik / branch / path)`);
+      const tree = await treeRes.json();
+      return (tree.tree || [])
+        .filter(it => it.type === 'blob' && /\.(xlsx|xls|csv)$/i.test(it.path) && (!cleanPath || it.path.startsWith(cleanPath + '/')))
+        .map(it => ({ name: it.path.split('/').pop(), path: it.path, download_url: null }));
+    }
+
+    async function loadFromGitHub() {
+      if (loading) return;
+      loading = true;
+      showErr('');
+      const repoVal = repo.value.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '');
+      const br = branch.value.trim() || 'main';
+      const cleanPath = path.value.trim().replace(/^\/+|\/+$/g, '');
+      info.textContent = 'Sync GitHub...';
+      try {
+        const targets = (await listRepoFiles(repoVal, br, cleanPath)).sort((a, b) => a.name.localeCompare(b.name));
+        if (!targets.length) throw new Error('Tidak ada file .xlsx/.xls/.csv di repository/folder tersebut.');
+
+        const fresh = [];
+        const errs = [];
+        for (let idx = 0; idx < targets.length; idx++) {
+          const f = targets[idx];
+          info.textContent = `Sync GitHub (${idx + 1}/${targets.length}): ${f.name}`;
+          const rawUrl = f.download_url || `https://raw.githubusercontent.com/${repoVal}/${encodeURIComponent(br)}/${f.path}`;
+          const fRes = await fetch(rawUrl, { cache: 'no-store' });
+          if (!fRes.ok) { errs.push(`${f.name}: HTTP ${fRes.status}`); continue; }
+          const buf = await fRes.arrayBuffer();
+          fresh.push(...parseBuffer(buf, f.name));
+        }
+        if (errs.length) showErr(errs.join('\n'));
+        if (fresh.length) {
+          rows = fresh;
+          refreshFilters();
+          render();
+        }
+      } catch (err) {
+        showErr(err.message || String(err));
+        info.textContent = 'Gagal sync GitHub';
+      } finally {
+        loading = false;
+      }
+    }
+
+    files.addEventListener('change', async e => {
+      showErr('');
+      const list = [...(e.target.files || [])];
+      if (!list.length) return;
+      try {
+        for (const file of list) {
+          const buf = await file.arrayBuffer();
+          rows.push(...parseBuffer(buf, file.name));
+        }
+        refreshFilters();
+        render();
+      } catch (err) { showErr(err.message || String(err)); }
+      e.target.value = '';
+    });
+
+    function setAutoTimer() {
+      if (timer) clearInterval(timer);
+      const sec = +autoSel.value;
+      if (sec > 0) timer = setInterval(() => { if (!document.hidden) loadFromGitHub(); }, sec * 1000);
+    }
+
+    reloadBtn.onclick = loadFromGitHub;
+    autoSel.onchange = setAutoTimer;
+    [dedup, monthSel, taskSel].forEach(el => el.addEventListener('change', render));
+
+    function activeRows() {
+      let data = rows.filter(r => taskSel.value === 'ALL' || r.task === taskSel.value);
+      if (dedup.checked) {
+        const seen = new Set();
+        data = data.filter(r => { const k = `${r.date}|${r.id || r.call || r.file + r.i}`; return seen.has(k) ? false : seen.add(k); });
+      }
+      return data;
+    }
+
+    function render() {
+      const data = activeRows();
+      if (!data.length) { out.textContent = 'Tidak ada data.'; return; }
+      const m = monthSel.value || data.at(-1).month;
+      const mRows = data.filter(r => r.month === m);
+      const maxDay = Math.max(1, ...mRows.map(r => r.day));
+      const days = Array.from({ length: maxDay }, (_, i) => i + 1);
+
+      const dayTot = Array(maxDay).fill(0), dayOk = Array(maxDay).fill(0), dayFail = Array(maxDay).fill(0);
+      const mat = Object.fromEntries(CODES.map(c => [c, Array(maxDay).fill(0)]));
+      mRows.forEach(r => {
+        if (!mat[r.code]) mat[r.code] = Array(maxDay).fill(0);
+        mat[r.code][r.day - 1]++; dayTot[r.day - 1]++;
+        r.fail ? dayFail[r.day - 1]++ : dayOk[r.day - 1]++;
+      });
+
+      const failCnt = mRows.filter(r => r.fail).length, okCnt = mRows.length - failCnt;
+      const jam = new Date().toTimeString().slice(0, 8);
+      info.textContent = `Sync ${jam} | ${m} | Total ${nfmt(mRows.length)} | OK ${pfmt(okCnt, mRows.length)} | Fail ${pfmt(failCnt, mRows.length)}`;
+
+      const allCodes = [...new Set([...CODES, ...Object.keys(mat)])];
+      const sHead = ['Intention', 'Kategori', 'Total', '%'];
+      const sBody = allCodes.map(c => {
+        const tot = (mat[c] || []).reduce((a, b) => a + b, 0);
+        return [`${c}: ${LABELS[c] || 'Other'}`, UNSUCCESS.has(c) ? 'Unsuccess' : 'Success', nfmt(tot), pfmt(tot, mRows.length)];
+      });
+      const sFoot = [
+        ['Success Call (selain F & G)', 'Success', nfmt(okCnt), pfmt(okCnt, mRows.length)],
+        ['Unsuccess Call (F & G)', 'Unsuccess', nfmt(failCnt), pfmt(failCnt, mRows.length)],
+        ['Grand Total', '-', nfmt(mRows.length), '100,0%']
+      ];
+
+      const months = [...new Set(data.map(r => r.month))].sort();
+      const mHead = ['Bulan', 'Total', 'Success', 'Success %', 'Unsuccess', 'Unsuccess %'];
+      const mBody = months.map(mo => {
+        const sub = data.filter(r => r.month === mo), f = sub.filter(r => r.fail).length, s = sub.length - f;
+        return [mo, nfmt(sub.length), nfmt(s), pfmt(s, sub.length), nfmt(f), pfmt(f, sub.length)];
+      });
+
+      const dHead = ['Intention', ...days.map(String), 'Total', '%'];
+      const qtyBody = allCodes.map(c => {
+        const arr = mat[c] || Array(maxDay).fill(0);
+        const tot = arr.reduce((a, b) => a + b, 0);
+        return { label: `${c}: ${LABELS[c] || 'Other'}`, cells: arr.map(v => ({ txt: nfmt(v), style: '' })), tot: nfmt(tot), pct: pfmt(tot, mRows.length) };
+      });
+      const qtyFoot = [
+        { label: 'Success Call (selain F & G)', cells: dayOk.map(v => ({ txt: nfmt(v), style: '' })), tot: nfmt(okCnt), pct: pfmt(okCnt, mRows.length) },
+        { label: 'Unsuccess Call (F & G)', cells: dayFail.map(v => ({ txt: nfmt(v), style: '' })), tot: nfmt(failCnt), pct: pfmt(failCnt, mRows.length) },
+        { label: 'Grand Total', cells: dayTot.map(v => ({ txt: nfmt(v), style: '' })), tot: nfmt(mRows.length), pct: '100,0%' }
+      ];
+
+      const dayMaxOkPct = Array(maxDay).fill(0), dayMaxFgPct = Array(maxDay).fill(0);
+      allCodes.forEach(c => {
+        const isFG = UNSUCCESS.has(c), arr = mat[c] || Array(maxDay).fill(0);
+        arr.forEach((v, i) => {
+          const pct = dayTot[i] ? (v / dayTot[i]) * 100 : 0;
+          if (isFG) dayMaxFgPct[i] = Math.max(dayMaxFgPct[i], pct);
+          else dayMaxOkPct[i] = Math.max(dayMaxOkPct[i], pct);
+        });
+      });
+
+      const pctBody = allCodes.map(c => {
+        const arr = mat[c] || Array(maxDay).fill(0), tot = arr.reduce((a, b) => a + b, 0), isFG = UNSUCCESS.has(c);
+        return {
+          label: `${c}: ${LABELS[c] || 'Other'}`,
+          cells: arr.map((v, i) => {
+            const pct = dayTot[i] ? (v / dayTot[i]) * 100 : 0;
+            return { txt: pct.toFixed(1).replace('.', ',') + '%', style: isFG ? pinkHeatStyle(pct, dayMaxFgPct[i]) : colHeatStyle(pct, dayMaxOkPct[i]) };
+          }),
+          tot: nfmt(tot), pct: pfmt(tot, mRows.length)
+        };
+      });
+      const pctFoot = [
+        { label: 'Success % (Daily)', cells: dayOk.map((v, i) => ({ txt: pfmt(v, dayTot[i]), style: '' })), tot: nfmt(okCnt), pct: pfmt(okCnt, mRows.length) },
+        { label: 'Unsuccess % (Daily)', cells: dayFail.map((v, i) => ({ txt: pfmt(v, dayTot[i]), style: '' })), tot: nfmt(failCnt), pct: pfmt(failCnt, mRows.length) },
+        { label: 'Grand Total', cells: dayTot.map(v => ({ txt: v ? '100,0%' : '0,0%', style: '' })), tot: nfmt(mRows.length), pct: '100,0%' }
+      ];
+
+      const simpleTbl = (title, h, b, ft = []) =>
+        `<h3>${title}</h3><div class="wrap"><table><thead><tr>${h.map((x,i)=>`<th class="${i>=2?'num':''}">${x}</th>`).join('')}</tr></thead><tbody>${b.map(r=>`<tr>${r.map((x,i)=>`<td class="${i>=2?'num':''}">${x}</td>`).join('')}</tr>`).join('')}</tbody>${ft.length?`<tfoot>${ft.map(r=>`<tr>${r.map((x,i)=>`<td class="${i>=2?'num':''}">${x}</td>`).join('')}</tr>`).join('')}</tfoot>`:''}</table></div>`;
+
+      const matrixTbl = (title, rowsObj, footObj) =>
+        `<h3>${title}</h3><div class="wrap"><table><thead><tr>${dHead.map((x,i)=>`<th class="${i?'num':''}">${x}</th>`).join('')}</tr></thead><tbody>${rowsObj.map(r=>`<tr><td>${r.label}</td>${r.cells.map(c=>`<td class="num" style="${c.style}">${c.txt}</td>`).join('')}<td class="num">${r.tot}</td><td class="num">${r.pct}</td></tr>`).join('')}</tbody><tfoot>${footObj.map(r=>`<tr><td>${r.label}</td>${r.cells.map(c=>`<td class="num" style="${c.style}">${c.txt}</td>`).join('')}<td class="num">${r.tot}</td><td class="num">${r.pct}</td></tr>`).join('')}</tfoot></table></div>`;
+
+      out.innerHTML =
+        simpleTbl(`1. Ringkasan Intention (${m}, 1–${maxDay})`, sHead, sBody, sFoot) +
+        simpleTbl('Tren Monthly Activity', mHead, mBody) +
+        matrixTbl(`2. Detail Daily · Absolut Qty (${m}, 1–${maxDay})`, qtyBody, qtyFoot) +
+        matrixTbl(`3. Detail Daily · Persentase % (${m}, 1–${maxDay})`, pctBody, pctFoot);
+
+      csvData = [
+        ['Tabel', `Ringkasan ${m}`], sHead, ...sBody, ...sFoot, [],
+        ['Tabel', 'Monthly'], mHead, ...mBody, [],
+        ['Tabel', `Daily Qty ${m}`], dHead, ...qtyBody.map(r => [r.label, ...r.cells.map(c => c.txt), r.tot, r.pct]), ...qtyFoot.map(r => [r.label, ...r.cells.map(c => c.txt), r.tot, r.pct]), [],
+        ['Tabel', `Daily Pct ${m}`], dHead, ...pctBody.map(r => [r.label, ...r.cells.map(c => c.txt), r.tot, r.pct]), ...pctFoot.map(r => [r.label, ...r.cells.map(c => c.txt), r.tot, r.pct])
+      ];
+    }
+
+    copyTextBtn.onclick = () => navigator.clipboard.writeText(out.innerText);
+    copyHtmlBtn.onclick = async () => {
+      try { await navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob([out.innerHTML], { type: 'text/html' }), 'text/plain': new Blob([out.innerText], { type: 'text/plain' }) })]); }
+      catch { navigator.clipboard.writeText(out.innerText); }
+    };
+    csvBtn.onclick = () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([csvData.map(r => r.map(c => `"${String(c).replace(/"/g,'""')}"`).join(',')).join('\n')], { type: 'text/csv' }));
+      a.download = 'voice_bot_github.csv'; a.click();
+    };
+
+    setAutoTimer();
+    loadFromGitHub();
+  </script>
+</body>
+</html>
